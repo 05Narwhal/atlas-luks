@@ -111,8 +111,9 @@ impl SectorCipher {
         }
     }
 
-    /// Encrypts a sector, for building test data.
-    #[cfg(test)]
+    /// Encrypts `data` in place as the sector with IV number `number`: the
+    /// exact inverse of [`SectorCipher::decrypt_sector`]. `data` is a whole
+    /// number of 16-byte blocks.
     pub fn encrypt_sector(&self, number: u64, data: &mut [u8]) {
         match &self.0 {
             Mode::Xts(xts, iv) => xts.encrypt_with_tweak(tweak_of(iv.apply(number)), data),
@@ -148,7 +149,6 @@ fn cbc_decrypt(key: &AesKey, iv: [u8; 16], data: &mut [u8]) {
     }
 }
 
-#[cfg(test)]
 fn cbc_encrypt(key: &AesKey, iv: [u8; 16], data: &mut [u8]) {
     let mut previous = iv;
     for block in data.as_chunks_mut::<16>().0.iter_mut() {

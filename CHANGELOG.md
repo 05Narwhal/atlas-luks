@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `SectorCipher::encrypt_sector` and `Xts::encrypt_with_tweak` are public (they were test-only): the exact inverses of the decrypting calls, for writers such as `atlas-bitlocker`.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.

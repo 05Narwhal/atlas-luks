@@ -93,8 +93,7 @@ impl Xts {
         }
     }
 
-    /// The inverse of [`Self::decrypt_with_tweak`], for building test data.
-    #[cfg(any(test, feature = "test-util"))]
+    /// The inverse of [`Self::decrypt_with_tweak`].
     pub fn encrypt_with_tweak(&self, tweak: [u8; 16], data: &mut [u8]) {
         let mut t = tweak;
         self.tweak.encrypt(&mut t);
