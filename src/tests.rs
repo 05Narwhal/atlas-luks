@@ -46,6 +46,36 @@ fn xts_ieee_1619_vector_1() {
     assert_eq!(again, ct);
 }
 
+/// Units longer than one batch of blocks: the same bytes as the definition,
+/// one block at a time, so the tweak carries from batch to batch.
+#[test]
+fn xts_units_of_several_batches_match_the_block_by_block_definition() {
+    use super::xts::AesKey;
+    let key: Vec<u8> = (0..64u8).collect();
+    let xts = Xts::new(&key).unwrap();
+    let data_key = AesKey::new(&key[..32]).unwrap();
+    let tweak_key = AesKey::new(&key[32..]).unwrap();
+    for len in [16usize, 496, 512, 528, 1024, 4096, 4112] {
+        let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut tweak = 7u128.to_le_bytes();
+        tweak_key.encrypt(&mut tweak);
+        let mut t = u128::from_le_bytes(tweak);
+        let mut expected = plain.clone();
+        for block in expected.chunks_mut(16) {
+            let mask = t.to_le_bytes();
+            block.iter_mut().zip(mask).for_each(|(b, m)| *b ^= m);
+            data_key.encrypt(block);
+            block.iter_mut().zip(mask).for_each(|(b, m)| *b ^= m);
+            t = (t << 1) ^ if t >> 127 == 1 { 0x87 } else { 0 };
+        }
+        let mut data = plain.clone();
+        xts.encrypt_with_tweak(7u128.to_le_bytes(), &mut data);
+        assert_eq!(data, expected, "encrypt {len}");
+        xts.decrypt_sector(7, &mut data);
+        assert_eq!(data, plain, "decrypt {len}");
+    }
+}
+
 #[test]
 fn xts_ieee_1619_vector_2() {
     // Vector 2: keys 11..11 and 22..22, data unit 0x3333333333, 32 bytes of 0x44.

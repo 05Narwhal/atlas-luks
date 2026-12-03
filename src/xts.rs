@@ -42,6 +42,24 @@ impl AesKey {
         }
     }
 
+    /// Encrypts whole blocks in place, as many at once as the processor takes.
+    fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        let blocks = AesBlock::cast_slice_from_core_mut(blocks);
+        match self {
+            Self::Aes128(k) => k.encrypt_blocks(blocks),
+            Self::Aes256(k) => k.encrypt_blocks(blocks),
+        }
+    }
+
+    /// Decrypts whole blocks in place, as many at once as the processor takes.
+    fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        let blocks = AesBlock::cast_slice_from_core_mut(blocks);
+        match self {
+            Self::Aes128(k) => k.decrypt_blocks(blocks),
+            Self::Aes256(k) => k.decrypt_blocks(blocks),
+        }
+    }
+
     /// Decrypts one 16-byte block in place. Any other length is left alone.
     pub fn decrypt(&self, block: &mut [u8]) {
         if let Ok(b) = <&mut AesBlock>::try_from(block) {
@@ -83,28 +101,36 @@ impl Xts {
     /// Decrypts `data` with the data unit number `tweak` (16 bytes, as given
     /// to the cipher before it is encrypted).
     pub fn decrypt_with_tweak(&self, tweak: [u8; 16], data: &mut [u8]) {
-        let mut t = tweak;
-        self.tweak.encrypt(&mut t);
-        for block in data.as_chunks_mut::<16>().0.iter_mut() {
-            xor16(block, &t);
-            self.data.decrypt(block);
-            xor16(block, &t);
-            t = double(t);
-        }
+        self.apply(tweak, data, AesKey::decrypt_blocks);
     }
 
     /// The inverse of [`Self::decrypt_with_tweak`].
     pub fn encrypt_with_tweak(&self, tweak: [u8; 16], data: &mut [u8]) {
+        self.apply(tweak, data, AesKey::encrypt_blocks);
+    }
+
+    /// One data unit through `cipher`, a batch of blocks at a time so the
+    /// processor works on several at once.
+    fn apply(&self, tweak: [u8; 16], data: &mut [u8], cipher: fn(&AesKey, &mut [[u8; 16]])) {
         let mut t = tweak;
         self.tweak.encrypt(&mut t);
-        for block in data.as_chunks_mut::<16>().0.iter_mut() {
-            xor16(block, &t);
-            self.data.encrypt(block);
-            xor16(block, &t);
-            t = double(t);
+        let mut tweaks = [[0u8; 16]; BATCH];
+        for batch in data.as_chunks_mut::<16>().0.chunks_mut(BATCH) {
+            for (block, slot) in batch.iter_mut().zip(tweaks.iter_mut()) {
+                *slot = t;
+                xor16(block, &t);
+                t = double(t);
+            }
+            cipher(&self.data, batch);
+            for (block, slot) in batch.iter_mut().zip(tweaks.iter()) {
+                xor16(block, slot);
+            }
         }
     }
 }
+
+/// Blocks given to the cipher at once: one 512-byte sector.
+const BATCH: usize = 32;
 
 /// The plain64 tweak of data unit `unit`.
 #[doc(hidden)]
