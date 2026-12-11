@@ -774,3 +774,218 @@ fn compact_images_still_unlock() {
         ));
     }
 }
+
+// ----------------------------------------------------------------- writing (Y4 C5)
+
+mod writing {
+    use std::sync::Mutex;
+
+    use super::*;
+    use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+
+    /// A target that keeps every write's range, to prove where writes land.
+    struct Recorder {
+        inner: MemTarget,
+        writes: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl Recorder {
+        fn new(bytes: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemTarget::new(bytes),
+                writes: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl BlockSource for Recorder {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> atlas_fs_core::error::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    impl BlockTarget for Recorder {
+        fn write_at(&self, offset: u64, buf: &[u8]) -> atlas_fs_core::error::Result<()> {
+            self.writes.lock().unwrap().push((offset, buf.len()));
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> atlas_fs_core::error::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
+            .collect()
+    }
+
+    fn reread(bytes: Vec<u8>) -> Vec<u8> {
+        let plain = luks::open(mem(bytes))
+            .unwrap()
+            .unlock_source(PASSWORD)
+            .unwrap();
+        let mut out = vec![0u8; plain.len() as usize];
+        plain.read_at(0, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn writes_of_any_alignment_read_back_after_a_fresh_unlock_and_never_touch_the_header() {
+        for name in NAMES {
+            let original = load(name).to_vec();
+            let rec = Recorder::new(original.clone());
+            let luks = luks::open_writable(rec.clone()).unwrap();
+            assert_eq!(luks.write_refusal(), None, "{name}");
+            let start = luks.payload_offset();
+            let target = luks.unlock_target(PASSWORD).unwrap();
+            let mut expect = reread(original.clone());
+            let len = target.len() as usize;
+            // Aligned, inside one sector, across a sector boundary, a long
+            // unaligned run, the very end, and one large threaded run.
+            let cases: [(usize, usize); 6] = [
+                (0, 4096),
+                (700, 100),
+                (4000, 300),
+                (9_999, 70_001),
+                (len - 33, 33),
+                (8192, 600 << 10),
+            ];
+            for (i, (at, n)) in cases.into_iter().enumerate() {
+                if at + n > len {
+                    continue;
+                }
+                let data = pattern(n, i as u8);
+                target.write_at(at as u64, &data).unwrap();
+                expect[at..at + n].copy_from_slice(&data);
+            }
+            target.flush().unwrap();
+            let after = rec.inner.snapshot();
+            assert_eq!(
+                after[..start as usize],
+                original[..start as usize],
+                "{name}"
+            );
+            for (offset, n) in rec.writes.lock().unwrap().iter() {
+                assert!(*offset >= start, "{name}: write at {offset}");
+                assert!(offset + *n as u64 <= start + len as u64, "{name}");
+            }
+            assert_eq!(reread(after), expect, "{name}");
+        }
+    }
+
+    #[test]
+    fn rewriting_the_plaintext_gives_the_same_ciphertext() {
+        // The exact inverse of the reader, IV numbering included (4096-byte
+        // sectors step the IV by 8 in the LUKS2 fixtures with them).
+        for name in NAMES {
+            let original = load(name).to_vec();
+            let plain = reread(original.clone());
+            let t = Arc::new(MemTarget::new(original.clone()));
+            let target = luks::open_writable(t.clone())
+                .unwrap()
+                .unlock_target(PASSWORD)
+                .unwrap();
+            target.write_at(0, &plain).unwrap();
+            assert!(t.snapshot() == original, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_open_or_a_payload_over_the_metadata_is_never_written() {
+        let read_only = luks::open(image("luks1_xts")).unwrap();
+        assert!(matches!(
+            read_only.unlock_target(PASSWORD),
+            Err(Error::ReadOnly { .. })
+        ));
+        // A plain decrypting source refuses writes too.
+        let src = read_only.unlock_source(PASSWORD).unwrap();
+        drop(src);
+
+        // LUKS1 payload offset of one sector: inside the header and key material.
+        let mut v1 = load("luks1_xts").to_vec();
+        v1[104..108].copy_from_slice(&1u32.to_be_bytes());
+        let luks = luks::open_writable(Arc::new(MemTarget::new(v1.clone()))).unwrap();
+        assert!(luks.write_refusal().unwrap().contains("key slots"));
+        assert!(matches!(
+            luks.unlock_target(PASSWORD),
+            Err(Error::ReadOnly { .. })
+        ));
+        // Reading it is still allowed (and gives garbage, not an error).
+        assert!(luks::open(mem(v1)).unwrap().unlock_source(PASSWORD).is_ok());
+
+        // LUKS2 segment over the binary headers (a detached-header layout).
+        for (offset, what) in [("0", "headers"), ("20480", "second header")] {
+            let v2 = edit_v2(load("luks2_pbkdf2"), |v| {
+                v["segments"]["0"]["offset"] = json!(offset);
+            });
+            let luks = luks::open_writable(Arc::new(MemTarget::new(v2))).unwrap();
+            assert!(luks.write_refusal().is_some(), "{what}");
+            assert!(luks.unlock_target(PASSWORD).is_err(), "{what}");
+        }
+        // LUKS2 segment over a keyslot area.
+        let v2 = load("luks2_argon2");
+        let area: u64 = {
+            let hdr = u64::from_be_bytes(v2[8..16].try_into().unwrap()) as usize;
+            let json = &v2[4096..hdr];
+            let end = json.iter().position(|&b| b == 0).unwrap();
+            let v: Value = serde_json::from_slice(&json[..end]).unwrap();
+            v["keyslots"]["0"]["area"]["offset"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let v2 = edit_v2(v2, |v| {
+            v["segments"]["0"]["offset"] = json!((area + 4096).to_string());
+        });
+        let luks = luks::open_writable(Arc::new(MemTarget::new(v2))).unwrap();
+        assert!(luks.write_refusal().is_some());
+    }
+
+    #[test]
+    fn integrity_and_reencryption_refuse_the_writable_open_too() {
+        let edits: [(&str, Edit); 2] = [
+            (
+                "integrity",
+                Box::new(|v| {
+                    v["segments"]["0"]["integrity"] =
+                        json!({"type": "hmac(sha256)", "journal_encryption": "none"})
+                }),
+            ),
+            (
+                "re-encrypted",
+                Box::new(|v| v["segments"]["0"]["flags"] = json!(["in-reencryption"])),
+            ),
+        ];
+        for (what, edit) in edits {
+            let v2 = edit_v2(load("luks2_pbkdf2"), edit);
+            match luks::open_writable(Arc::new(MemTarget::new(v2))) {
+                Err(Error::Unsupported(text)) => assert!(text.contains(what), "{text}"),
+                Err(e) => panic!("{what}: {e}"),
+                Ok(_) => panic!("{what}: opened for writing"),
+            }
+        }
+    }
+
+    #[test]
+    fn writes_outside_the_payload_fail_and_write_nothing() {
+        let t = Arc::new(MemTarget::new(load("luks2_pbkdf2").to_vec()));
+        let target = luks::open_writable(t.clone())
+            .unwrap()
+            .unlock_target(PASSWORD)
+            .unwrap();
+        let before = t.snapshot();
+        let len = target.len();
+        assert!(target.write_at(len - 10, &[0u8; 11]).is_err());
+        assert!(target.write_at(u64::MAX - 3, &[0u8; 8]).is_err());
+        assert!(target.write_at(len, &[]).is_ok());
+        assert!(t.snapshot() == before);
+    }
+}

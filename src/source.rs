@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! [`Decrypted`]: a read-only `BlockSource` that decrypts an encrypted payload
-//! as it is read, and the sector ciphers it uses.
+//! [`Decrypted`]: a `BlockSource` that decrypts an encrypted payload as it is
+//! read (and, opened over a target, a `BlockTarget` that encrypts as it is
+//! written), and the sector ciphers it uses.
 
 use std::sync::Arc;
 
@@ -12,10 +13,23 @@ use zeroize::Zeroizing;
 use super::clip;
 use super::xts::{AesKey, Xts, tweak_of};
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::io::block::{BlockSource, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
-/// The most bytes read and decrypted in one call to the inner source.
+/// The most bytes read and decrypted, or encrypted and written, in one call to
+/// the inner source.
 const MAX_RUN: u64 = 1 << 20;
+/// Runs from this size up are split over threads: one core does about
+/// 1.5 GB/s of AES-XTS, a copy or a scan can use more.
+const SPLIT_FROM: usize = 512 << 10;
+/// The most threads one run uses.
+const MAX_THREADS: usize = 4;
+
+/// Which way a run goes through the cipher.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Decrypt,
+    Encrypt,
+}
 
 /// How a sector's initialisation vector comes from its number.
 #[derive(Clone, Copy)]
@@ -162,11 +176,17 @@ fn cbc_encrypt(key: &AesKey, iv: [u8; 16], data: &mut [u8]) {
 
 /// An encrypted payload, read as plaintext.
 ///
-/// Reads of any offset and length decrypt the whole sectors they touch. The
-/// source is read-only. The key lives inside the cipher and is wiped when the
-/// source is dropped.
+/// Reads of any offset and length decrypt the whole sectors they touch. Made
+/// with [`Decrypted::with_target`] it is also a [`BlockTarget`]: a write
+/// encrypts the whole sectors it touches (a sector it only partly covers is
+/// read and decrypted first) and writes them in place, with nothing cached.
+/// Without a target a write fails with `Error::ReadOnly`. Nothing outside the
+/// payload range is ever written. The key lives inside the cipher and is
+/// wiped when the source is dropped.
 pub struct Decrypted {
     inner: Arc<dyn BlockSource>,
+    /// The same medium as `inner`, writable; `None` for a read-only payload.
+    target: Option<Arc<dyn BlockTarget>>,
     cipher: SectorCipher,
     /// Byte offset of the payload in `inner`.
     start: u64,
@@ -204,6 +224,7 @@ impl Decrypted {
         match start.checked_add(len) {
             Some(end) if end <= size && len.is_multiple_of(u64::from(sector_size)) => Ok(Self {
                 inner,
+                target: None,
                 cipher,
                 start,
                 len,
@@ -225,12 +246,65 @@ impl Decrypted {
             .wrapping_add(index.wrapping_mul(self.iv_step))
     }
 
+    /// This payload, writable through `target`, which must be the same
+    /// medium the payload was made over (its length is checked again).
+    /// Fails with `Error::OutOfBounds` when the payload does not lie inside
+    /// `target`.
+    pub fn with_target(mut self, target: Arc<dyn BlockTarget>) -> Result<Self> {
+        let size = target.len();
+        match self.start.checked_add(self.len) {
+            Some(end) if end <= size => {
+                self.target = Some(target);
+                Ok(self)
+            }
+            _ => Err(Error::OutOfBounds {
+                offset: self.start,
+                len: self.len,
+                size,
+            }),
+        }
+    }
+
     /// Decrypts `data`, a run of whole sectors starting at sector `first`.
     fn decrypt_run(&self, first: u64, data: &mut [u8]) {
-        let size = usize::try_from(self.sector_size).unwrap_or(512);
+        self.crypt(Way::Decrypt, first, data);
+    }
+
+    /// Encrypts `data`, a run of whole sectors starting at sector `first`.
+    fn encrypt_run(&self, first: u64, data: &mut [u8]) {
+        self.crypt(Way::Encrypt, first, data);
+    }
+
+    /// One run through the cipher; runs of [`SPLIT_FROM`] bytes and more are
+    /// split over up to [`MAX_THREADS`] threads, each taking whole sectors.
+    fn crypt(&self, way: Way, first: u64, data: &mut [u8]) {
+        let size = usize::try_from(self.sector_size).unwrap_or(512).max(16);
+        if data.len() < SPLIT_FROM {
+            self.crypt_part(way, first, size, data);
+            return;
+        }
+        let sectors = data.len().div_ceil(size);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, MAX_THREADS);
+        let per_sectors = sectors.div_ceil(threads).max(1);
+        let per = per_sectors.saturating_mul(size);
+        std::thread::scope(|scope| {
+            for (i, part) in data.chunks_mut(per).enumerate() {
+                let skip = (i as u64).saturating_mul(per_sectors as u64);
+                let start = first.wrapping_add(skip);
+                scope.spawn(move || self.crypt_part(way, start, size, part));
+            }
+        });
+    }
+
+    fn crypt_part(&self, way: Way, first: u64, size: usize, data: &mut [u8]) {
         for (n, sector) in data.chunks_exact_mut(size).enumerate() {
-            let index = first.wrapping_add(n as u64);
-            self.cipher.decrypt_sector(self.iv_number(index), sector);
+            let number = self.iv_number(first.wrapping_add(n as u64));
+            match way {
+                Way::Decrypt => self.cipher.decrypt_sector(number, sector),
+                Way::Encrypt => self.cipher.encrypt_sector(number, sector),
+            }
         }
     }
 }
@@ -304,5 +378,84 @@ impl BlockSource for Decrypted {
             }
         }
         Ok(())
+    }
+}
+
+impl BlockTarget for Decrypted {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        let Some(target) = &self.target else {
+            return Err(Error::ReadOnly {
+                reason: "this encrypted volume was opened for reading only".into(),
+            });
+        };
+        check_range(offset, buf.len(), self.len)?;
+        let total = buf.len();
+        let oob = || out_of_bounds(offset, total, self.len);
+        let sector = u64::from(self.sector_size);
+        let sector_len = usize::try_from(self.sector_size).map_err(|_| oob())?;
+        let max_run = usize::try_from(MAX_RUN).map_err(|_| oob())?;
+        // Plaintext, then ciphertext, of the sectors one run covers.
+        let mut run: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        let mut done = 0usize;
+        while done < total {
+            let remaining = total.checked_sub(done).ok_or_else(oob)?;
+            let at = offset
+                .checked_add(u64::try_from(done).map_err(|_| oob())?)
+                .ok_or_else(oob)?;
+            let index = at.checked_div(sector).ok_or_else(oob)?;
+            let within =
+                usize::try_from(at.checked_rem(sector).ok_or_else(oob)?).map_err(|_| oob())?;
+            // At most MAX_RUN bytes of sectors per run, starting at `index`.
+            let take = remaining.min(max_run.checked_sub(within).ok_or_else(oob)?);
+            let end_in_run = within.checked_add(take).ok_or_else(oob)?;
+            let span = end_in_run
+                .checked_next_multiple_of(sector_len)
+                .ok_or_else(oob)?;
+            run.clear();
+            run.resize(span, 0);
+            let disk = index
+                .checked_mul(sector)
+                .and_then(|n| n.checked_add(self.start))
+                .ok_or_else(oob)?;
+            // The sectors the write only partly covers keep their other bytes.
+            if within != 0 {
+                let head = run.get_mut(..sector_len).ok_or_else(oob)?;
+                self.inner.read_at(disk, head)?;
+                self.decrypt_run(index, head);
+            }
+            let tail_partial = !end_in_run.is_multiple_of(sector_len);
+            if tail_partial && (within == 0 || span > sector_len) {
+                let from = span.checked_sub(sector_len).ok_or_else(oob)?;
+                let last = index
+                    .checked_add(
+                        u64::try_from(from.checked_div(sector_len).ok_or_else(oob)?)
+                            .map_err(|_| oob())?,
+                    )
+                    .ok_or_else(oob)?;
+                let at_disk = disk
+                    .checked_add(u64::try_from(from).map_err(|_| oob())?)
+                    .ok_or_else(oob)?;
+                let tail = run.get_mut(from..).ok_or_else(oob)?;
+                self.inner.read_at(at_disk, tail)?;
+                self.decrypt_run(last, tail);
+            }
+            let src = buf
+                .get(done..done.checked_add(take).ok_or_else(oob)?)
+                .ok_or_else(oob)?;
+            run.get_mut(within..end_in_run)
+                .ok_or_else(oob)?
+                .copy_from_slice(src);
+            self.encrypt_run(index, &mut run);
+            target.write_at(disk, &run)?;
+            done = done.checked_add(take).ok_or_else(oob)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        match &self.target {
+            Some(target) => target.flush(),
+            None => Ok(()),
+        }
     }
 }

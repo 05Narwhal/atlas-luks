@@ -4,13 +4,14 @@
 
 **Read LUKS1 and LUKS2 encrypted volumes: unlock with a password and read the decrypted payload as a `BlockSource`.**
 
-LUKS is the standard disk encryption format on Linux. `atlas-luks` parses the header, finds the volume key from a password, and returns a `BlockSource` that decrypts the payload sector by sector as it is read, so the result goes straight to a filesystem reader. Reading only: nothing here writes.
+LUKS is the standard disk encryption format on Linux. `atlas-luks` parses the header, finds the volume key from a password, and returns a `BlockSource` that decrypts the payload sector by sector as it is read, so the result goes straight to a filesystem reader. Opened over a writable target, the same payload encrypts what is written to it, so a filesystem writer works through it unchanged; the header and key slots are never written.
 
 ## Features
 
 - **LUKS1 and LUKS2** headers.
 - Keyslot unlock with **PBKDF2 or Argon2**, with caps on the work a header may ask for, so a hostile header cannot demand unbounded time or memory.
-- **AES-XTS and AES-CBC** sector decryption.
+- **AES-XTS and AES-CBC** sector decryption and encryption; runs of 512 KiB and more go over up to 4 threads.
+- `luks::open_writable(target)` and `Luks::unlock_target(password)` give the payload as a `BlockTarget` that encrypts as it writes (a sector a write only partly covers is read and decrypted first; nothing is cached). `Luks::write_refusal` names a layout whose payload would overlap the header or key material (a detached header, a hostile header), which is never opened for writing. Volumes with integrity (dm-integrity) or a re-encryption in progress are refused.
 - `luks::mount(source, mounter)` gives one locked volume whose `unlock` decrypts the payload and passes it to a `Mounter` you supply, because this crate reads no filesystem itself.
 
 ## Quick start
@@ -41,7 +42,7 @@ The password, derived keys, keyslot material and volume key live in `Zeroizing` 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
+- **Writes only where asked.** Nothing is written unless the caller opened the volume with `open_writable`, and then only inside the encrypted payload range.
 
 ## Feature flags
 

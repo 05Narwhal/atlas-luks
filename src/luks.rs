@@ -31,7 +31,7 @@ use super::source::{Decrypted, SectorCipher};
 use super::{bad_field, clip, corrupt, out_of_range};
 use atlas_fs_core::error::{CorruptKind, Error, Result};
 use atlas_fs_core::fs::{ContainerVolume, FileSystem, LockedVolume, VolumeState};
-use atlas_fs_core::io::block::BlockSource;
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
 const V1_STRUCTURE: &str = "LUKS1 header";
 const V2_STRUCTURE: &str = "LUKS2 header";
@@ -177,15 +177,33 @@ pub fn open_with_limits(source: Arc<dyn BlockSource>, limits: Limits) -> Result<
     let header = read_header(&*source)?;
     Ok(Luks {
         source,
+        target: None,
         header,
         limits,
     })
+}
+
+/// Reads the LUKS header of `target` with the default [`Limits`], for
+/// writing: [`Luks::unlock_target`] gives the payload as a target that
+/// encrypts as it is written. Nothing is written by the open.
+pub fn open_writable(target: Arc<dyn BlockTarget>) -> Result<Luks> {
+    open_writable_with_limits(target, Limits::default())
+}
+
+/// [`open_writable`] with other [`Limits`].
+pub fn open_writable_with_limits(target: Arc<dyn BlockTarget>, limits: Limits) -> Result<Luks> {
+    let source: Arc<dyn BlockSource> = Arc::clone(&target) as Arc<dyn BlockSource>;
+    let mut luks = open_with_limits(source, limits)?;
+    luks.target = Some(target);
+    Ok(luks)
 }
 
 /// A LUKS volume waiting for its password. Holds the parsed header and the
 /// source, never a password or a key.
 pub struct Luks {
     source: Arc<dyn BlockSource>,
+    /// The same medium as `source`, when opened with [`open_writable`].
+    target: Option<Arc<dyn BlockTarget>>,
     header: Header,
     limits: Limits,
 }
@@ -213,6 +231,63 @@ impl Luks {
             Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
         };
         Ok(Arc::new(decrypted))
+    }
+
+    /// Byte offset of the encrypted payload in the source.
+    pub fn payload_offset(&self) -> u64 {
+        match &self.header {
+            Header::V1(h) => h.payload_start,
+            Header::V2(h) => h.segment.offset,
+        }
+    }
+
+    /// Why the payload must not be written, or `None` when it may be (once
+    /// unlocked). The header, its copy and every keyslot's key material are
+    /// never written; a payload that starts before they end (a detached
+    /// header, an odd or hostile layout) would overwrite them, and is
+    /// refused. A volume this reader cannot open at all (integrity,
+    /// re-encryption, another cipher) already failed at the open.
+    pub fn write_refusal(&self) -> Option<String> {
+        let (start, metadata_end) = match &self.header {
+            Header::V1(h) => (h.payload_start, h.metadata_end),
+            Header::V2(h) => (h.segment.offset, h.metadata_end),
+        };
+        (start < metadata_end).then(|| {
+            format!(
+                "the encrypted data starts at byte {start}, inside the LUKS header and key slots \
+                 (they end at byte {metadata_end}); writing could destroy the volume's keys"
+            )
+        })
+    }
+
+    /// The decrypted payload as a target that encrypts what is written to
+    /// it, when `password` opens a keyslot. Only the payload range is ever
+    /// written: the header and key slots never are. Fails with
+    /// `Error::ReadOnly` when the volume was opened with [`open`] or
+    /// [`Luks::write_refusal`] names a reason, and with
+    /// `Error::WrongPassword` as [`Luks::unlock_source`] does. Nothing is
+    /// written by the unlock.
+    pub fn unlock_target(&self, password: &str) -> Result<Arc<dyn BlockTarget>> {
+        let Some(target) = &self.target else {
+            return Err(Error::ReadOnly {
+                reason: "this encrypted volume was opened for reading only".into(),
+            });
+        };
+        if let Some(reason) = self.write_refusal() {
+            return Err(Error::ReadOnly {
+                reason: reason.into(),
+            });
+        }
+        let password = Zeroizing::new(password.as_bytes().to_vec());
+        let mut budget = Budget {
+            pbkdf2_left: self.limits.pbkdf2_total,
+            argon2_left: self.limits.argon2_total,
+        };
+        let decrypted = match &self.header {
+            Header::V1(h) => self.unlock_v1(h, &password, &mut budget)?,
+            Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
+        };
+        Ok(Arc::new(decrypted.with_target(Arc::clone(target))?))
     }
 
     fn unlock_v1(&self, h: &V1, password: &[u8], budget: &mut Budget) -> Result<Decrypted> {
@@ -476,6 +551,8 @@ struct V1 {
     hash: Hash,
     payload_start: u64,
     payload_len: u64,
+    /// Where the header and the active keyslots' key material end.
+    metadata_end: u64,
     key_bytes: usize,
     mk_digest: [u8; 20],
     mk_salt: [u8; 32],
@@ -496,6 +573,9 @@ struct V2 {
     slots: Vec<V2Slot>,
     digests: Vec<V2Digest>,
     segment: V2Segment,
+    /// Where the two header copies and every keyslot area (of any type)
+    /// end, as the JSON states them.
+    metadata_end: u64,
 }
 
 struct V2Slot {
@@ -673,6 +753,7 @@ fn read_v1(source: &dyn BlockSource) -> Result<V1> {
     }
 
     let mut slots = Vec::new();
+    let mut metadata_end = V1_HEADER as u64;
     for i in 0..8usize {
         let at = 208usize.saturating_add(i.saturating_mul(48));
         let state = u32::from_be_bytes(array(V1_STRUCTURE, &b, at)?);
@@ -718,6 +799,7 @@ fn read_v1(source: &dyn BlockSource) -> Result<V1> {
                 ));
             }
         }
+        metadata_end = metadata_end.max(offset.saturating_add(size));
         slots.push(V1Slot {
             iterations,
             salt,
@@ -732,6 +814,7 @@ fn read_v1(source: &dyn BlockSource) -> Result<V1> {
         ));
     }
     Ok(V1 {
+        metadata_end,
         cipher,
         hash,
         payload_start,
@@ -1117,7 +1200,26 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
         slots,
         digests,
         segment,
+        metadata_end: v2_metadata_end(&root)?,
     })
+}
+
+/// Where the LUKS2 metadata ends: the two binary headers with their JSON
+/// areas and the keyslots area after them (`config`), and every keyslot's own
+/// area, whatever its type.
+fn v2_metadata_end(root: &Value) -> Result<u64> {
+    let config = field(root, "config")?;
+    let json_size = num(config, "json_size")?;
+    let header = json_size.saturating_add(V2_BINARY as u64).saturating_mul(2);
+    let mut end = header.saturating_add(opt_num(config, "keyslots_size", 0)?);
+    for (_, ks) in members(root, "keyslots")? {
+        if let Some(area) = ks.get("area") {
+            let offset = opt_num(area, "offset", 0)?;
+            let size = opt_num(area, "size", 0)?;
+            end = end.max(offset.saturating_add(size));
+        }
+    }
+    Ok(end)
 }
 
 fn parse_segment(root: &Value, source_len: u64) -> Result<V2Segment> {
