@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Version moves to 26.1.1-a with the rest of the atlas crates (no licence change: MIT OR Apache-2.0).
 - `SectorCipher::encrypt_sector` and `Xts::encrypt_with_tweak` are public (they were test-only): the exact inverses of the decrypting calls, for writers such as `atlas-bitlocker`.
 
 ## 26.0.2-a
