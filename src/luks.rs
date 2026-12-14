@@ -217,6 +217,14 @@ impl Luks {
         }
     }
 
+    /// The cipher of the payload as the header writes it, such as `aes-xts-plain64`. Plain text in the header.
+    pub fn cipher(&self) -> &str {
+        match &self.header {
+            Header::V1(h) => &h.cipher,
+            Header::V2(h) => &h.segment.cipher,
+        }
+    }
+
     /// The decrypted payload, when `password` opens a keyslot. The password
     /// and every key made on the way are wiped before this returns, except
     /// the volume key inside the returned source.
@@ -463,6 +471,10 @@ impl LockedVolume for LockedLuks {
     fn unlock(&self, password: &str) -> Result<Arc<dyn FileSystem>> {
         let payload = self.luks.unlock_source(password)?;
         (self.mounter)(payload)
+    }
+
+    fn cipher(&self) -> Option<String> {
+        Some(self.luks.cipher().to_owned())
     }
 }
 
