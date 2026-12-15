@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use atlas_fs_core::io::block::{BlockSource, MemSource};
-use atlas_luks::{Limits, open_with_limits};
+use atlas_luks::luks::{Limits, open_with_limits};
 use libfuzzer_sys::fuzz_target;
 
 const LIMITS: Limits = Limits {
