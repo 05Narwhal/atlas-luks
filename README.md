@@ -97,3 +97,16 @@ Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-A
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:luks -->
+**LUKS1 and LUKS2** (layer)
+
+| Feature | Read | Write |
+|---|---|---|
+| Password unlock | generated images (`release:LUKS`): cryptsetup opens the same images | - |
+| Encryption | generated images (`release:LUKS`): AES-XTS and AES-CBC | - |
+| Overwrite | - | generated images (`release:LUKS`): the inner filesystem is written through |
+| Crash safety | - | generated images (`release:LUKS`): 4,251 cuts |
+| Create new | - | not supported: making a LUKS volume is disk management (P4) |
+<!-- /capabilities:luks -->

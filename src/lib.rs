@@ -111,3 +111,6 @@ pub(crate) fn clip(text: &str) -> String {
         .take(40)
         .collect::<String>()
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;
