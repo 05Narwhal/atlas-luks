@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- AES-192 keys (XTS and CBC) and the `sha384` and `ripemd160` hashes unlock.
+- `LockedVolume::unlock_payload` gives the decrypted bytes, so a caller can open what is not one filesystem (LVM inside LUKS).
+
 ## 26.1.1-a
 
 - Version moves to 26.1.1-a with the rest of the atlas crates (no licence change: MIT OR Apache-2.0).

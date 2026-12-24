@@ -5,8 +5,9 @@
 //! memory, and the anti-forensic (AF) merge.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use ripemd::Ripemd160;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{bad_field, clip, corrupt};
@@ -21,19 +22,25 @@ pub enum Hash {
     Sha256,
     /// SHA-512 (64 bytes).
     Sha512,
+    /// SHA-384 (48 bytes).
+    Sha384,
+    /// RIPEMD-160 (20 bytes).
+    Ripemd160,
 }
 
 /// The largest output of any [`Hash`].
 const MAX_DIGEST: usize = 64;
 
 impl Hash {
-    /// The hash called `name` in a header. Anything but sha1, sha256 and
-    /// sha512 (ripemd160, whirlpool, ...) is `Error::Unsupported`.
+    /// The hash called `name` in a header. Anything but sha1, sha256,
+    /// sha384, sha512 and ripemd160 (whirlpool, ...) is `Error::Unsupported`.
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "sha1" => Ok(Self::Sha1),
             "sha256" => Ok(Self::Sha256),
             "sha512" => Ok(Self::Sha512),
+            "sha384" => Ok(Self::Sha384),
+            "ripemd160" => Ok(Self::Ripemd160),
             other => Err(Error::unsupported(format!("hash {}", clip(other)))),
         }
     }
@@ -41,8 +48,9 @@ impl Hash {
     /// Output size in bytes.
     pub const fn output_len(self) -> usize {
         match self {
-            Self::Sha1 => 20,
+            Self::Sha1 | Self::Ripemd160 => 20,
             Self::Sha256 => 32,
+            Self::Sha384 => 48,
             Self::Sha512 => 64,
         }
     }
@@ -66,6 +74,8 @@ impl Hash {
             Self::Sha1 => run::<Sha1>(parts, out),
             Self::Sha256 => run::<Sha256>(parts, out),
             Self::Sha512 => run::<Sha512>(parts, out),
+            Self::Sha384 => run::<Sha384>(parts, out),
+            Self::Ripemd160 => run::<Ripemd160>(parts, out),
         }
     }
 }
@@ -90,6 +100,8 @@ pub fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, out: &m
         Hash::Sha1 => pbkdf2::pbkdf2_hmac::<Sha1>(password, salt, rounds, out),
         Hash::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, rounds, out),
         Hash::Sha512 => pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, rounds, out),
+        Hash::Sha384 => pbkdf2::pbkdf2_hmac::<Sha384>(password, salt, rounds, out),
+        Hash::Ripemd160 => pbkdf2::pbkdf2_hmac::<Ripemd160>(password, salt, rounds, out),
     }
 }
 
@@ -271,7 +283,7 @@ mod tests {
         );
         assert_eq!(Hash::parse("sha512").unwrap().output_len(), 64);
         assert!(matches!(
-            Hash::parse("ripemd160"),
+            Hash::parse("whirlpool"),
             Err(Error::Unsupported(_))
         ));
         assert!(ct_eq(b"abc", b"abc"));

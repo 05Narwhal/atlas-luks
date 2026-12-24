@@ -6,27 +6,29 @@
 //!
 //! Only whole 16-byte blocks are handled: a disk sector is always a multiple
 //! of 16 bytes, so ciphertext stealing is not needed. The key is the two AES
-//! keys joined, 32 bytes (AES-128-XTS) or 64 bytes (AES-256-XTS).
+//! keys joined: 32 bytes (AES-128-XTS), 48 (AES-192-XTS) or 64 (AES-256-XTS).
 
 use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use aes::{Aes128, Aes256};
+use aes::{Aes128, Aes192, Aes256};
 
 type AesBlock = Block<Aes128>;
 
-/// An AES key of 128 or 256 bits (public for `atlas-bitlocker`'s AES-CCM). The key schedule is wiped when it drops.
+/// An AES key of 128, 192 or 256 bits (public for `atlas-bitlocker`'s AES-CCM). The key schedule is wiped when it drops.
 #[doc(hidden)]
 // One key is held per sector cipher, never in a collection: the size is no cost.
 #[allow(clippy::large_enum_variant)]
 pub enum AesKey {
     Aes128(Aes128),
+    Aes192(Aes192),
     Aes256(Aes256),
 }
 
 impl AesKey {
-    /// `key` of 16 or 32 bytes, or `None`.
+    /// `key` of 16, 24 or 32 bytes, or `None`.
     pub fn new(key: &[u8]) -> Option<Self> {
         match key.len() {
             16 => Aes128::new_from_slice(key).ok().map(Self::Aes128),
+            24 => Aes192::new_from_slice(key).ok().map(Self::Aes192),
             32 => Aes256::new_from_slice(key).ok().map(Self::Aes256),
             _ => None,
         }
@@ -37,6 +39,7 @@ impl AesKey {
         if let Ok(b) = <&mut AesBlock>::try_from(block) {
             match self {
                 Self::Aes128(k) => k.encrypt_block(b),
+                Self::Aes192(k) => k.encrypt_block(b),
                 Self::Aes256(k) => k.encrypt_block(b),
             }
         }
@@ -47,6 +50,7 @@ impl AesKey {
         let blocks = AesBlock::cast_slice_from_core_mut(blocks);
         match self {
             Self::Aes128(k) => k.encrypt_blocks(blocks),
+            Self::Aes192(k) => k.encrypt_blocks(blocks),
             Self::Aes256(k) => k.encrypt_blocks(blocks),
         }
     }
@@ -56,6 +60,7 @@ impl AesKey {
         let blocks = AesBlock::cast_slice_from_core_mut(blocks);
         match self {
             Self::Aes128(k) => k.decrypt_blocks(blocks),
+            Self::Aes192(k) => k.decrypt_blocks(blocks),
             Self::Aes256(k) => k.decrypt_blocks(blocks),
         }
     }
@@ -65,6 +70,7 @@ impl AesKey {
         if let Ok(b) = <&mut AesBlock>::try_from(block) {
             match self {
                 Self::Aes128(k) => k.decrypt_block(b),
+                Self::Aes192(k) => k.decrypt_block(b),
                 Self::Aes256(k) => k.decrypt_block(b),
             }
         }
@@ -81,7 +87,7 @@ impl Xts {
     /// An XTS key of 32 or 64 bytes (two AES keys); `None` for any other
     /// length.
     pub fn new(key: &[u8]) -> Option<Self> {
-        if key.len() != 32 && key.len() != 64 {
+        if !matches!(key.len(), 32 | 48 | 64) {
             return None;
         }
         let (k1, k2) = key.split_at(key.len() / 2);

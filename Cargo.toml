@@ -26,6 +26,8 @@ hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# The `ripemd160` hash some older LUKS volumes use (RustCrypto, the same `digest` as sha2).
+ripemd = { version = "0.2", default-features = false }
 # Secrets are wiped when dropped.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # LUKS2 JSON metadata and its base64 blobs.

@@ -104,7 +104,7 @@ fn xts_aes_256_with_a_large_unit_number() {
 
 #[test]
 fn xts_rejects_odd_key_sizes() {
-    for n in [0, 16, 24, 31, 33, 48, 63, 65, 128] {
+    for n in [0, 16, 24, 31, 33, 47, 49, 63, 65, 128] {
         assert!(Xts::new(&vec![1u8; n]).is_none(), "{n}");
     }
 }
@@ -366,9 +366,9 @@ fn luks1_absurd_values_are_rejected() {
     b[8 + 7] = 0;
     assert!(is_unsupported(&open_err(b), "serpent"));
     let mut b = base.clone();
-    b[72..72 + 9].copy_from_slice(b"ripemd160");
+    b[72..72 + 9].copy_from_slice(b"whirlpool");
     b[72 + 9] = 0;
-    assert!(is_unsupported(&open_err(b), "ripemd160"));
+    assert!(is_unsupported(&open_err(b), "whirlpool"));
     // No active keyslot.
     let mut b = base;
     b[208..212].copy_from_slice(&0xDEADu32.to_be_bytes());
@@ -563,8 +563,8 @@ fn luks2_absurd_metadata_is_rejected() {
         ),
         (
             "af hash",
-            "ripemd160",
-            Box::new(|v| v["keyslots"]["0"]["af"]["hash"] = json!("ripemd160")),
+            "whirlpool",
+            Box::new(|v| v["keyslots"]["0"]["af"]["hash"] = json!("whirlpool")),
         ),
         (
             "kdf hash",
@@ -987,5 +987,38 @@ mod writing {
         assert!(target.write_at(u64::MAX - 3, &[0u8; 8]).is_err());
         assert!(target.write_at(len, &[]).is_ok());
         assert!(t.snapshot() == before);
+    }
+}
+
+/// Published vectors: FIPS 197 C.2 (AES-192) and the `abc` digests of FIPS 180 and RIPEMD-160.
+#[test]
+fn aes_192_and_the_sha384_and_ripemd160_hashes_match_their_published_vectors() {
+    use crate::kdf::{Hash, digest_into};
+    use crate::xts::AesKey;
+
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let key = AesKey::new(&hex("000102030405060708090a0b0c0d0e0f1011121314151617")).unwrap();
+    let mut block = hex("00112233445566778899aabbccddeeff");
+    key.encrypt(&mut block);
+    assert_eq!(block, hex("dda97ca4864cdfe06eaf70a0ec0d7191"));
+    key.decrypt(&mut block);
+    assert_eq!(block, hex("00112233445566778899aabbccddeeff"));
+    for (name, want) in [
+        (
+            "sha384",
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7",
+        ),
+        ("ripemd160", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"),
+    ] {
+        let hash = Hash::parse(name).unwrap();
+        let mut out = vec![0u8; hash.output_len()];
+        digest_into(hash, b"abc", &mut out);
+        assert_eq!(out, hex(want), "{name}");
     }
 }

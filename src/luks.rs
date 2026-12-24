@@ -473,6 +473,10 @@ impl LockedVolume for LockedLuks {
         (self.mounter)(payload)
     }
 
+    fn unlock_payload(&self, password: &str) -> Option<Result<Arc<dyn BlockSource>>> {
+        Some(self.luks.unlock_source(password))
+    }
+
     fn cipher(&self) -> Option<String> {
         Some(self.luks.cipher().to_owned())
     }
