@@ -2,13 +2,14 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! LUKS1 and LUKS2 volumes: reading the header, finding the volume key from a
-//! password and decrypting the payload as it is read.
+//! password, and decrypting and encrypting the payload as it is read and written.
 //!
 //! [`luks`] parses the LUKS1 and LUKS2 headers and unlocks a keyslot with a
 //! password; [`source::Decrypted`] is the [`BlockSource`](atlas_fs_core::io::block::BlockSource)
-//! that decrypts the payload sector by sector (AES-XTS and AES-CBC); [`xts`]
-//! is AES-XTS written over the `aes` block cipher; [`kdf`] holds PBKDF2,
-//! Argon2 and the anti-forensic merge. Reading only: nothing here writes.
+//! that decrypts the payload sector by sector (AES-XTS and AES-CBC) and, opened
+//! for writing, is also a [`BlockTarget`](atlas_fs_core::io::block::BlockTarget)
+//! that encrypts what is written; [`xts`] is AES-XTS written over the `aes`
+//! block cipher; [`kdf`] holds PBKDF2, Argon2 and the anti-forensic merge.
 //!
 //! Secrets (the password, derived keys, keyslot material, the volume key) live
 //! in [`zeroize::Zeroizing`] buffers and are wiped when dropped. Nothing formats
@@ -29,7 +30,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

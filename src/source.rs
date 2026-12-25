@@ -384,8 +384,7 @@ impl BlockSource for Decrypted {
 impl BlockTarget for Decrypted {
     /// Encrypts and writes `buf`. A sector the range covers only in part is read, decrypted, patched and
     /// written back whole, with nothing held between the read and the write: **one writer at a time**
-    /// (two threads writing into the same sector could lose one of the writes). The file system writers of
-    /// Disk Atlas (ext, FAT, exFAT, NTFS, HFS+) each serialise their device writes behind one lock.
+    /// (two threads writing into the same sector could lose one of the writes).
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         let Some(target) = &self.target else {
             return Err(Error::ReadOnly {

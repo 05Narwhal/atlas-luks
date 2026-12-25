@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-luks.svg)](https://crates.io/crates/atlas-luks) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-luks/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-luks/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-luks.svg)
 
-**Read LUKS1 and LUKS2 encrypted volumes: unlock with a password and read the decrypted payload as a `BlockSource`.**
+**Read and write LUKS1 and LUKS2 encrypted volumes: unlock with a password and use the decrypted payload as a `BlockSource` or a `BlockTarget`.**
 
 LUKS is the standard disk encryption format on Linux. `atlas-luks` parses the header, finds the volume key from a password, and returns a `BlockSource` that decrypts the payload sector by sector as it is read, so the result goes straight to a filesystem reader. Opened over a writable target, the same payload encrypts what is written to it, so a filesystem writer works through it unchanged; the header and key slots are never written.
 
@@ -46,7 +46,7 @@ The password, derived keys, keyslot material and volume key live in `Zeroizing` 
 
 ## Feature flags
 
-- `test-util`: exposes the synthetic test image builders and fuzz seed inputs this crate's own tests use, for tests of crates built on it. It is not part of the stable API.
+- `test-util`: exposes the test images (real `cryptsetup` results, stored compressed) that this crate's own tests and fuzz seeds are built from, for tests of crates built on it. It adds a dependency on `zstd` and is not part of the stable API.
 
 ## Install
 

@@ -145,8 +145,9 @@ pub fn is_luks(head: &[u8]) -> bool {
         )
 }
 
-/// Mounts the decrypted payload of a volume: the engine's probe and mount,
-/// supplied by the caller because this crate reads no filesystem itself.
+/// Mounts the decrypted payload of a volume: finds the filesystem in it and
+/// opens it. Supplied by the caller because this crate reads no filesystem
+/// itself.
 pub type Mounter = fn(Arc<dyn BlockSource>) -> Result<Arc<dyn FileSystem>>;
 
 /// Mounts a source that starts with a LUKS header: one locked volume. Its
