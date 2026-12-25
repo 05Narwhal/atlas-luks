@@ -21,7 +21,8 @@ const LUKS_WRITE: &[Cell] = &[
     Cell::new(F::CrashSafety, L::GeneratedImages)
         .proof("release:LUKS")
         .note("4,251 cuts"),
-    Cell::new(F::CreateNew, L::NotSupported).note("making a LUKS volume is disk management (P4)"),
+    Cell::new(F::CreateNew, L::NotSupported)
+        .note("making a LUKS volume is disk management, which this crate does not do"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.
